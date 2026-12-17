@@ -21,9 +21,42 @@ from urllib.request import url2pathname
 
 from . import model as m
 from . import plans
+from .history import Revision
+from .history_sources import CodexHistory
 
 CODEX_DIR = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 ORCA_DB = Path.home() / "Library/Application Support/Orca/agent-session-domain.db"
+
+
+def _plan_receipt(command, output, exit_code, session):
+    """Recover a committed local wfwatch write, from an exact, successful CLI invocation."""
+    if exit_code != 0 or not isinstance(output, str) or len(output) > plans.MAX_BYTES:
+        return None
+    if not output.lstrip().startswith("{"):
+        return None
+    if isinstance(command, list) and len(command) == 3 and command[1] in ("-c", "-lc"):
+        command = command[2]
+    if isinstance(command, str) and "wfwatch" in command:
+        try:
+            parser = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>\n")
+            parser.whitespace = " \t\r"
+            parser.whitespace_split = True
+            command = list(parser)
+        except ValueError:
+            return None
+    if not isinstance(command, list) or len(command) < 3 or not all(isinstance(arg, str) for arg in command):
+        return None
+    if Path(command[0]).name not in ("wfwatch", "wfwatch.exe") or command[1:3] not in (
+        ["plan", "set"],
+        ["plan", "step"],
+    ):
+        return None
+    if any(arg and all(c in ";&|()<>\n" for c in arg) for arg in command[3:]):
+        return None
+    try:
+        return plans.validate(json.loads(output), session)
+    except (ValueError, TypeError, RecursionError):
+        return None
 
 
 # A deliberately small, non-executing reader for sequential code-mode prints.
@@ -297,6 +330,7 @@ class CodexWatch(m.SessionWatch):
         self._commands: dict[str, str] = {}
         self._completed_commands: dict[str, tuple[dict, object]] = {}
         self._cells: dict[str, list[tuple[str, dict]]] = {}
+        self._cell_started: dict[str, datetime] = {}
         self._observed: dict[str, datetime] = {}
         self.cli_child_ids: set[str] = set()
         self.writer_alive = False
@@ -304,6 +338,10 @@ class CodexWatch(m.SessionWatch):
         self.plan_explanation = ""
         self._native_plan = ([], "")
         self.plan_read_error = False
+        self.history = CodexHistory()
+        self._plan_revision = 0
+        self._unscoped_plans: dict[str, Revision] = {}
+        self._history_seq = 0
         self.main.label = label or info.name
         # A long turn can push turn_context out of the activity tail. Seed its model
         # from a bounded header; later context records still override it normally.
@@ -330,9 +368,14 @@ class CodexWatch(m.SessionWatch):
             self.cli_child_ids.clear()
             self._completed_commands.clear()
             self._cells.clear()
+            self._cell_started.clear()
             self._observed.clear()
             self.plan_steps.clear()
             self.plan_explanation = ""
+            self.history = CodexHistory()
+            self._plan_revision = 0
+            self._unscoped_plans.clear()
+            self._history_seq = 0
         for entry in entries:
             try:
                 self._feed(entry)
@@ -347,6 +390,21 @@ class CodexWatch(m.SessionWatch):
             self.plan_read_error = True
         if explicit is not None:
             self._plan_update(explicit)
+        if explicit is not None and explicit["revision"] != self._plan_revision:
+            for record in plans.revisions(self.session_id, explicit, self._plan_revision):
+                at = m.parse_ts(record.get("updated_at"))
+                baseline = not self._plan_revision and record["revision"] > 1
+                if at is not None and baseline:
+                    for prior in self.history.requests.values():
+                        if prior.ended and prior.ended < at and not prior.plan_unknown:
+                            prior.plan_unknown = True
+                            self.history.dirty.add(prior.key)
+                self._record_explicit(record, baseline=baseline)
+                self._plan_revision = record["revision"]
+            self._plan_revision = explicit["revision"]
+        for key, revision in list(self._unscoped_plans.items()):
+            if self._assign_explicit(revision):
+                del self._unscoped_plans[key]
         at = m.now()
         if expire:
             self.expire_tasks(at)
@@ -373,6 +431,12 @@ class CodexWatch(m.SessionWatch):
 
     def _running_own(self) -> list[m.BgTask]:
         return [t for t in self._tasks.values() if t.status == m.RUNNING]
+
+    def bg_map(self) -> dict[str, m.BgTask]:
+        return self._tasks
+
+    def own_events(self) -> list[m.Event]:
+        return self._own_events
 
     def shown(self, at=None) -> bool:
         return (self.writer_alive and self.status in m.ACTIVE_STATUSES) or super().shown(at)
@@ -412,6 +476,8 @@ class CodexWatch(m.SessionWatch):
                 if running:
                     cell_id = running[1]
                     self._cells[cell_id] = plan
+                    if started is not None:
+                        self._cell_started[cell_id] = started
                     self._apply_command(
                         {"session_id": "cell:" + cell_id, "output": text.partition("Output:\n")[2]},
                         name,
@@ -446,18 +512,24 @@ class CodexWatch(m.SessionWatch):
                     data["exit_code"] = int(match[1])
                 if data:
                     data["output"] = text.partition("Output:\n")[2]
-            self._apply_command(data, result_name, result_args, started, ts)
+            origin = self._cell_started.get(m._s(args.get("cell_id")), started) if name == "wait" else started
+            self._apply_command(data, result_name, result_args, origin, ts)
         if name == "wait" and cell_id and not re.match(r"\AScript running", m._s(blocks[0].get("text"))):
             self._cells.pop(cell_id, None)
+            self._cell_started.pop(cell_id, None)
 
     def _apply_command(self, data, name, args, started, ts) -> None:
         if name not in ("exec", "exec_command", "write_stdin", "wait"):
             return
         sid = str(data.get("session_id") or args.get("session_id") or "")
-        self.cli_child_ids.update(cli_children(args.get("cmd") or self._commands.get(sid), data.get("output")))
+        command = args.get("cmd") or self._commands.get(sid)
+        self._recover_plan(command, data.get("output"), data.get("exit_code"), ts)
+        children = cli_children(command, data.get("output"))
+        self.cli_child_ids.update(children)
+        task = self._tasks.get(sid)
+        self.history.cli(children, task.started if task is not None else started)
         if not sid or not ("session_id" in data or "exit_code" in data):
             return
-        task = self._tasks.get(sid)
         if task is None:
             if "session_id" not in data:
                 return
@@ -484,29 +556,63 @@ class CodexWatch(m.SessionWatch):
     def _command_completed(self, item, ts) -> None:
         if not isinstance(item, dict) or item.get("type") != "CommandExecution":
             return
+        self._recover_plan(item.get("command"), item.get("aggregated_output"), item.get("exit_code"), ts)
         duration = item.get("duration") or {}
-        self.cli_child_ids.update(
-            cli_children(
-                item.get("command"),
-                item.get("aggregated_output"),
-                cwd=m._s(item.get("cwd")),
-                completed=ts,
-                duration=duration.get("secs", 0) if isinstance(duration, dict) else 0,
-            )
+        seconds = duration.get("secs") if isinstance(duration, dict) else None
+        nanos = duration.get("nanos", 0) if isinstance(duration, dict) else 0
+        children = cli_children(
+            item.get("command"),
+            item.get("aggregated_output"),
+            cwd=m._s(item.get("cwd")),
+            completed=ts,
+            duration=seconds or 0,
         )
+        self.cli_child_ids.update(children)
         sid = str(item.get("process_id") or "")
         task = self._tasks.get(sid)
+        started = task.started if task is not None else None
+        if started is None and ts is not None and isinstance(seconds, (int, float)) and 0 <= seconds < 86400:
+            subsecond = nanos / 1e9 if isinstance(nanos, int) and 0 <= nanos < 1e9 else 0
+            started = ts - timedelta(seconds=seconds + subsecond)
+        self.history.cli(children, started)
         if task is not None:
             task.description = m.first_line(item.get("command"), 120) or task.description
             self._update_task(task, item.get("aggregated_output"), item.get("exit_code"), ts)
         elif sid:
             self._completed_commands[sid] = (item, ts)
 
+    def _recover_plan(self, command, output, exit_code, at) -> None:
+        record = _plan_receipt(command, output, exit_code, self.session_id)
+        if record is not None and at is not None:
+            updated = m.parse_ts(record.get("updated_at"))
+            if updated is not None and updated <= at:
+                self._record_explicit(record, baseline=False)
+
+    def _record_explicit(self, record, *, baseline: bool) -> None:
+        at = m.parse_ts(record.get("updated_at"))
+        if at is None:
+            return
+        steps = [m.PlanStep(item["step"], item["status"], m._s(item.get("id"))) for item in record["plan"]]
+        revision = Revision(f"explicit:{record['revision']}", at, steps, explicit=True, baseline=baseline)
+        if not self._assign_explicit(revision):
+            pending = self._unscoped_plans
+            if revision.key not in pending or not baseline:
+                pending[revision.key] = revision
+            if len(pending) > 100:
+                del pending[next(iter(pending))]
+
+    def _assign_explicit(self, revision: Revision) -> bool:
+        request = self.history.request_at(revision.at)
+        if request is None:
+            return False
+        self.history.plan(request, revision)
+        return True
+
     def merge_events(self) -> None:
         events = self._own_events + [e for child in self.children for e in child._own_events]
         self.events = sorted(events, key=lambda e: e.ts)[-300:]
 
-    def _plan_update(self, args: object) -> None:
+    def _plan_update(self, args: object) -> list[m.PlanStep] | None:
         if not isinstance(args, dict) or not isinstance(args.get("plan"), list):
             return
         steps = []
@@ -518,9 +624,15 @@ class CodexWatch(m.SessionWatch):
             step = m.first_line(item["step"], 500)
             if not step:
                 return
-            steps.append(m.PlanStep(step, item["status"]))
+            steps.append(m.PlanStep(step, item["status"], m._s(item.get("id"))))
         self.plan_steps = steps
         self.plan_explanation = m.first_line(args.get("explanation"), 500)
+        return steps
+
+    def _native_update(self, args: object, ts: datetime | None, key: str) -> None:
+        steps = self._plan_update(args)
+        if steps is not None and ts is not None and (request := self.history.request_at(ts)) is not None:
+            self.history.plan(request, Revision(key or f"{ts.isoformat()}:{self._history_seq}", ts, steps))
 
     def _feed(self, entry: dict) -> None:
         payload = entry.get("payload")
@@ -530,6 +642,7 @@ class CodexWatch(m.SessionWatch):
         ts = m.parse_ts(entry.get("timestamp"))
         if kind not in ("turn_context", "event_msg", "response_item"):
             return
+        self._history_seq += 1
         # Token/service records must not keep an otherwise silent session alive.
         activity = (
             kind == "turn_context"
@@ -560,8 +673,10 @@ class CodexWatch(m.SessionWatch):
             self.main.model = m._s(payload.get("model")) or self.main.model
             self.info.cwd = m._s(payload.get("cwd")) or self.info.cwd
         elif kind == "event_msg":
+            if ts is not None:
+                self.history.event(payload, ts)
             if typ == "plan_update":
-                self._plan_update(payload)
+                self._native_update(payload, ts, m._s(payload.get("id")))
             if typ == "item_completed":
                 self._command_completed(payload.get("item"), ts)
             if typ in ("task_started", "turn_started", "user_message"):
@@ -592,7 +707,7 @@ class CodexWatch(m.SessionWatch):
                     args = None
                 short_name = name.rsplit(".", 1)[-1]
                 if name in ("update_plan", "functions.update_plan"):
-                    self._plan_update(args)
+                    self._native_update(args, ts, m._s(payload.get("call_id")))
                 if short_name in ("exec_command", "write_stdin", "exec", "wait"):
                     command_args = args if isinstance(args, dict) else {}
                     if short_name == "exec" and isinstance(raw, str):

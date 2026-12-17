@@ -18,8 +18,10 @@ from rich.table import Table
 from rich.text import Text
 
 from . import __version__, i18n, model, theme
+from .history_tree import HistoryTree
+from .history_view import RequestView, recorded_session
 from .i18n import t as tr
-from .render import Overview, Painter, SessionPainter, keybar, tabs_line
+from .render import KeyBar, Overview, Painter, SessionPainter, history_menu, keybar, layout, tabs_line
 from .widgets import run_duration, run_state
 
 POLL_SEC = 0.5  # re-read files
@@ -111,6 +113,12 @@ class App:
         self.still = False  # full-screen frames without spinners and flowing dots (the screenshots)
         self.frame_error = ""
         self._digit: tuple[int, float] | None = None  # first digit of a two-digit number, and when it came
+        self.history_panel = ""
+        self.history_cursor: str | None = None
+        self.archived_session: SessionPainter | None = None
+        self.history_catalog: list[tuple[str, str, str]] = []
+        self.history_from_catalog = False
+        self.history_back = False
 
     # ---- painters ----
 
@@ -126,18 +134,23 @@ class App:
 
     def session_painter(self, s: model.SessionWatch) -> SessionPainter:
         p = self.session_painters.get(s.session_id)
-        if p is None or p.s is not s:
+        if p is None or p.source is not s:
             new = SessionPainter(s, self.colors, self.view)
             if p is not None:
                 new.scroll, new.plan_sel, new.plan_open = p.scroll, p.plan_sel, p.plan_open
+                new.request_id, new.revision_key, new.recorded = p.request_id, p.revision_key, p.recorded
+                new.stage_key, new.expanded = p.stage_key, p.expanded
+            else:
+                self._load_history(new)
             self.session_painters[s.session_id] = p = new
+        p.prepare()
         return p
 
     def prune(self) -> None:
         """Forget painters of runs and sessions the tracker no longer has."""
         for k in [k for k in self.painters if k not in self.tracker.runs]:
             del self.painters[k]
-        for k in [k for k in self.session_painters if k not in self.tracker.watches]:
+        for k in [k for k in self.session_painters if k not in self.tracker.watches and k != self.selected]:
             del self.session_painters[k]
 
     # ---- navigation ----
@@ -152,9 +165,14 @@ class App:
         return None
 
     def current_session(self) -> SessionPainter | None:
-        if self.mode == "detail" and isinstance(self.selected, str) and self.selected in self.tracker.watches:
-            return self.session_painter(self.tracker.watches[self.selected])
-        return None
+        if self.mode != "detail" or not isinstance(self.selected, str):
+            return None
+        if self.archived_session is not None and self.archived_session.source.session_id == self.selected:
+            return self.archived_session
+        if (watch := self.tracker.watches.get(self.selected)) is not None:
+            return self.session_painter(watch)
+        p = self.session_painters.get(self.selected)
+        return p if p is not None and (p.recorded or self.history_panel) else None
 
     def keys(self, multi: bool):
         if (sp := self.current_session()) is not None:
@@ -164,6 +182,71 @@ class App:
 
     def open(self, item: Path | str) -> None:
         self.mode, self.selected = "detail", item
+        self.history_panel, self.history_cursor, self.archived_session = "", None, None
+        self.history_from_catalog = False
+        self.history_back = False
+
+    def _load_history(self, painter: SessionPainter) -> None:
+        def read() -> None:
+            painter.recorded = {r.key: r for r in self.tracker.archive.requests(painter.source.session_id)}
+
+        self.safe("history", read)
+
+    def _open_history(self, painter: SessionPainter | None) -> None:
+        if painter is None:
+            self.safe("history", lambda: setattr(self, "history_catalog", self.tracker.archive.sessions()))
+            self.history_panel, self.history_cursor = "sessions", None
+        else:
+            self._load_history(painter)
+            painter.plan_open = False
+            painter.prepare()
+            self.history_panel = "requests"
+
+    def _history_index(self, rows: list[tuple[str, str, str]]) -> int:
+        return next((i for i, row in enumerate(rows) if row[0] == self.history_cursor), 0)
+
+    def _history_key(self, key: str) -> None:
+        painter = self.current_session()
+        if key in ("esc", "h", "H", "р"):
+            if self.history_panel == "requests" and self.history_from_catalog:
+                self.history_cursor = self.selected
+                self.history_panel, self.archived_session, self.mode = "sessions", None, "overview"
+            else:
+                self.history_panel = ""
+            return
+        if key in ("f", "а") and painter is not None:
+            painter.select_request(None)
+            self.history_panel = ""
+            return
+        if self.history_panel == "requests":
+            if painter is None:
+                return
+            if key == "enter":
+                self.history_panel, self.history_back = "", True
+            elif key in ("[", "]", "х", "ъ"):
+                painter.move_revision(-1 if key in ("[", "х") else 1)
+            else:
+                painter.move_tree(key)
+            return
+        rows = self.history_catalog
+        if not rows:
+            return
+        index = self._history_index(rows)
+        movement = {"up": -1, "down": 1, "pgup": -10, "pgdn": 10, "home": -len(rows), "end": len(rows)}
+        if key in movement:
+            self.history_cursor = rows[min(max(0, index + movement[key]), len(rows) - 1)][0]
+        elif key == "enter":
+            selected, title, project = rows[index]
+            source = self.tracker.watches.get(selected)
+            self.open(selected)
+            self.history_from_catalog = True
+            if source is None:
+                self.archived_session = SessionPainter(
+                    recorded_session(selected, title, project),
+                    self.colors,
+                    self.view,
+                )
+            self._open_history(self.current_session())
 
     def on_new(self, new: list[model.Run]) -> None:
         """In the detailed view of a workflow, move to a new running run only if the current one has stopped."""
@@ -182,11 +265,28 @@ class App:
         at = time.monotonic() if at is None else at
         items = self.items()
         sp = self.current_session()
+        if key in ("q", "Q", "й"):
+            return False
+        if self.history_panel:
+            self._history_key(key)
+            return True
         if sp is not None and sp.plan_open and key in ("esc", "p", "P", "з"):
             sp.plan_open, sp.scroll = False, 0
             return True
-        if key in ("q", "Q", "й"):
-            return False
+        if key in ("h", "H", "р") or (
+            key == "esc" and sp is not None and (sp.request_id is not None or self.history_back)
+        ):
+            self._open_history(sp)
+            return True
+        if sp is not None and key in ("[", "]", "х", "ъ"):
+            sp.move_revision(-1 if key in ("[", "х") else 1)
+            return True
+        if sp is not None and not sp.plan_open and sp.has_history:
+            tree_keys = ("up", "down", "left", "right", "home", "end")
+            if sp.view == "graph":
+                tree_keys += ("pgup", "pgdn")
+            if key in tree_keys and (sp.tree_inline or sp.view == "graph") and sp.move_tree(key):
+                return True
         if len(key) == 1 and "0" <= key <= "9":  # ASCII only: "²".isdigit() is true too
             self._on_digit(int(key), items, at)
             return True
@@ -205,14 +305,12 @@ class App:
                 p.expand_all = self.expand_all
         elif key in ("v", "м"):
             self.view = "cards" if self.view == "graph" else "graph"
-            for p in [*self.painters.values(), *self.session_painters.values()]:
+            archived = [self.archived_session] if self.archived_session is not None else []
+            for p in [*self.painters.values(), *self.session_painters.values(), *archived]:
                 p.view, p.scroll = self.view, 0
-        elif (
-            key in ("p", "P", "з")
-            and sp is not None
-            and (getattr(sp.s, "plan_steps", ()) or sp.s.session_id.startswith("codex:"))
-        ):
-            sp.plan_open, sp.scroll = True, 0
+        elif key in ("p", "P", "з") and sp is not None:
+            if getattr(sp.s, "plan_steps", ()) or sp.s.session_id.startswith("codex:") or isinstance(sp.s, RequestView):
+                sp.plan_open, sp.scroll = True, 0
         elif key in ("up", "down"):
             step = 1 if key == "down" else -1
             if (sp := self.current_session()) is not None:
@@ -227,7 +325,7 @@ class App:
             if (p := self.current()) is not None:
                 p.phase_sel, p.scroll = None, 0
             elif (sp := self.current_session()) is not None:
-                sp.scroll, sp.plan_sel = 0, None
+                sp.select_request(None)
         elif key == "enter" and self.mode == "overview" and items:
             self.open(items[0])
         return True
@@ -276,11 +374,16 @@ class App:
 
     def animating(self) -> bool:
         """Is anything on screen moving (spinners, flowing dots)? If not, redraw less often."""
+        if self.history_panel:
+            return False
         tr = self.tracker
         if self.mode == "detail":
             if isinstance(self.selected, Path):
                 r = tr.runs.get(self.selected)
                 return r is not None and r.state == "running"
+            painter = self.session_painters.get(self.selected)
+            if painter is not None and painter.request_id is not None:
+                return isinstance(painter.s, RequestView) and painter.s.live
             w = tr.watches.get(self.selected) if isinstance(self.selected, str) else None
             return w is not None and w.animating()
         return any(r.state == "running" for r in tr.visible()) or any(w.animating() for w in tr.active_sessions())
@@ -305,6 +408,35 @@ class App:
 
     def _view(self, snapshot: bool, height: int = 0) -> RenderableType:
         self.prune()
+        if self.history_panel:
+            painter = self.current_session()
+            if self.history_panel == "requests" and painter:
+                rows, index = painter.tree_rows()
+                keys = KeyBar(
+                    [
+                        ("↑↓", tr("history.select"), 1),
+                        ("←→", tr("history.branches"), 1),
+                        ("Enter", tr("history.graph"), 0),
+                        ("Esc", tr("key.back"), 0),
+                        ("[ ]", tr("history.revisions"), 2),
+                        ("f", tr("history.current"), 2),
+                        ("q", tr("key.quit"), 0),
+                    ]
+                )
+                return layout(
+                    [
+                        (Text(painter.source.name, no_wrap=True, overflow="ellipsis"), 1),
+                        (HistoryTree(rows, index), None),
+                        (keys, 1),
+                    ]
+                )
+            rows = self.history_catalog
+            return history_menu(
+                tr("history.sessions"),
+                [(title, state) for _, title, state in rows],
+                self._history_index(rows),
+                height,
+            )
         runs, sessions = self.tracker.visible(), self.tracker.active_sessions()
         for r in runs:
             self.painter(r)
@@ -317,8 +449,7 @@ class App:
                 if snapshot:
                     return p.snapshot(tabs=tabs)
                 return p.screen(height, tabs, self.keys(multi), animate=not self.still)
-            if isinstance(sel, str) and sel in self.tracker.watches:
-                sp = self.session_painter(self.tracker.watches[sel])
+            if (sp := self.current_session()) is not None:
                 if snapshot:
                     return sp.snapshot(tabs=tabs)
                 return sp.screen(height, tabs, self.keys(multi), animate=not self.still)

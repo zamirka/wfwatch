@@ -9,3 +9,4 @@ include skills/wfwatch-plan/SKILL.md
 include scripts/check_codex_install.py
 
 include docs/releases/0.6.0-validation.md
+include docs/releases/0.7.0.md

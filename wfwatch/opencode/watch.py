@@ -13,7 +13,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .. import model as m
-from .projection import Projection
+from ..history_sources import OpenCodeHistory
+from .projection import Projection, _part_time, _todo_steps
 from .store import JobRow, MessageRow, SessionRow, Store, StoreError, database_path
 
 PREFIX = "opencode:"
@@ -38,6 +39,8 @@ class OpenCodeWatch(m.SessionWatch):
         info = self._info(row)
         super().__init__(PREFIX + row.id, transcript, info)
         self._projection = Projection(self.main, info.name)
+        self.history = OpenCodeHistory()
+        self._history_loaded = False
         self._since: int | None = None
         self._observed: dict[str, datetime] = {}
         self.error = ""
@@ -100,12 +103,21 @@ class OpenCodeWatch(m.SessionWatch):
             fresh = store.sessions_by_ids([self.row.id])
             if fresh:
                 self.update(fresh[0])
+            if not self._history_loaded:
+                self.history.apply(store.history_messages(self.row.id), _todo_steps, _part_time)
+                self._history_loaded = True
             rows = self._messages(store)
+            self.history.apply(rows, _todo_steps, _part_time)
             self._projection.apply(rows)
             if rows:
                 last = max(int(r.updated.timestamp() * 1000) if r.updated else 0 for r in rows)
                 self._since = max(self._since or 0, last - self.ROW_OVERLAP_MS)
             jobs = store.jobs([self.row.id])
+            for job in jobs:
+                if job.session_id == self.row.id and job.child_session_id and job.created is not None:
+                    request = self.history.request_at(job.created)
+                    if request:
+                        self.history.subagent(request, job.child_session_id, job.created, job.title)
             self._projection.apply_jobs(jobs, store.shell_outputs())
             self._observe(jobs)
             self.poll_bg()  # a file being written is the freshest evidence a task still runs
@@ -155,6 +167,9 @@ class OpenCodeWatch(m.SessionWatch):
 
     def bg_map(self) -> dict[str, m.BgTask]:
         return self._projection.tasks
+
+    def own_events(self) -> list[m.Event]:
+        return self._projection.events
 
     @property
     def bg_tasks(self) -> list[m.BgTask]:

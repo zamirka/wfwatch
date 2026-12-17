@@ -356,3 +356,4 @@ def opencode_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 @pytest.fixture(autouse=True)
 def isolate_explicit_plans(tmp_path, monkeypatch):
     monkeypatch.setenv("WFWATCH_PLAN_DIR", str(tmp_path / "wfwatch-plans"))
+    monkeypatch.setenv("WFWATCH_HISTORY_DB", str(tmp_path / "history.sqlite3"))

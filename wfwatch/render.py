@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 from rich import box
@@ -17,7 +18,11 @@ from rich.table import Table
 from rich.text import Text
 
 from . import model as _model
-from .graph import MIN_W, GraphView, SessionGraph, pick
+from .graph import MIN_W, SIDEBAR_MIN_W, Canvas, GraphView, SessionGraph, pick, wrapped_title
+from .history import Request
+from .history_stage import StepKey, early_completions, step_keys
+from .history_tree import HistoryTree, TreeRow
+from .history_view import ALL_AGENTS, RequestView
 from .i18n import plural
 from .i18n import t as tr
 from .model import (
@@ -188,7 +193,7 @@ def keybar(mode: str, multi: bool, expand_all: bool, view: str = "graph", manual
     if multi or mode == "overview":
         nav = [("1–9", tr("key.open" if mode == "overview" else "key.goto"), 4), ("Tab", tr("key.next"), 5)]
     if mode == "overview":
-        return KeyBar([*nav, ("q", tr("key.quit"), 0)])
+        return KeyBar([("h", tr("history.sessions"), 1), *nav, ("q", tr("key.quit"), 0)])
     items = [*nav, ("o", tr("key.overview"), 1)]
     if mode == "detail":
         items.append(("↑↓", tr("key.phase"), 2))
@@ -697,6 +702,33 @@ def layout(parts: list[tuple[RenderableType, int | None]]) -> Layout:
     return lay
 
 
+def history_menu(title: str, rows: list[tuple[str, str]], selected: int, height: int) -> RenderableType:
+    limit = max(1, height - 3)
+    start = min(max(0, selected - limit + 1), max(0, len(rows) - limit))
+    lines = []
+    for i, (label, state) in enumerate(rows[start : start + limit], start):
+        prefix = "› " if i == selected else "  "
+        lines.append(
+            Text(
+                join(prefix + label, state),
+                style=bold(C.blue) if i == selected else C.text,
+                no_wrap=True,
+                overflow="ellipsis",
+            )
+        )
+    bar = KeyBar(
+        [
+            ("↑↓", tr("history.select"), 1),
+            ("Enter", tr("history.open"), 1),
+            ("Esc", tr("key.back"), 0),
+            ("f", tr("history.current"), 2),
+            ("q", tr("key.quit"), 0),
+        ]
+    )
+    body = Group(*lines) if lines else Text(tr("history.empty"), style=C.dim)
+    return layout([(Text(title, style=bold(C.blue), overflow="ellipsis", no_wrap=True), 2), (body, None), (bar, 1)])
+
+
 # ---- a session ----
 
 
@@ -733,12 +765,224 @@ class SessionPainter:
 
     def __init__(self, s: SessionWatch, colors: AgentColors | None = None, view: str = "graph"):
         self.s = s
+        self.source = s
         self.view = view
         self.plan_sel: int | None = None
         self.plan_open = False
         self.scroll = 0
         self.page = 1
         self.colors = colors if colors is not None else AgentColors()
+        self.recorded: dict[str, Request] = {}
+        self.request_id: str | None = None
+        self.revision_key: str | None = None
+        self.stage_key: StepKey | None = None
+        self.shown_stage: StepKey | None = None
+        self.expanded: set[str] = set()
+        self.tree_inline = True
+
+    @property
+    def has_history(self) -> bool:
+        history = self.source.history
+        return bool(self.recorded or (history is not None and history.current is not None))
+
+    def requests(self) -> list[Request]:
+        live = self.source.history.requests if self.source.history is not None else {}
+        found = dict(self.recorded)
+        for key, request in live.items():
+            saved = found.get(key)
+            if saved is None:
+                found[key] = request
+                continue
+            known_end = saved.ended is not None and (saved.outcome != "unknown" or request.ended is None)
+            found[key] = replace(
+                request,
+                title=request.title or saved.title,
+                ended=saved.ended if known_end else request.ended,
+                outcome=saved.outcome if known_end else request.outcome,
+                revisions={**saved.revisions, **request.revisions},
+                work={**saved.work, **request.work},
+                plan_unknown=saved.plan_unknown or request.plan_unknown,
+            )
+        return sorted(found.values(), key=lambda request: (request.started, request.key), reverse=True)
+
+    def select_request(self, key: str | None) -> None:
+        self.request_id, self.revision_key = key, None
+        self.stage_key = None
+        self.plan_sel, self.plan_open, self.scroll = None, False, 0
+        self.prepare()
+
+    def prepare(self) -> None:
+        history = self.source.history
+        self.s = self.source
+        self.shown_stage = None
+        if self.request_id == ALL_AGENTS:
+            return
+        if self.request_id:
+            saved = self.recorded.get(self.request_id)
+            live = history.requests.get(self.request_id) if history is not None else None
+            request = live or saved
+            if saved is not None and live is not None:
+                request = deepcopy(saved)
+                request.merge(live)
+        else:
+            request = (
+                history.current
+                if history is not None and history.current is not None
+                else next(
+                    iter(self.requests()),
+                    None,
+                )
+            )
+        if request is None:
+            return
+        latest = history.current if history is not None else None
+        live = latest is not None and latest.key == request.key and request.ended is None
+        live &= self.revision_key is None and self.source.info.alive and self.source.status in _model.ACTIVE_STATUSES
+        plans = self._plans(request)
+        revision = next((rev for rev in plans if rev.key == self.revision_key), None)
+        shown = revision or (plans[-1] if plans else None)
+        key = self.stage_key
+        if self.request_id is None:
+            self.expanded.add(request.key)
+            if shown is not None and live:
+                key = next(
+                    (
+                        key
+                        for key, step in zip(step_keys(shown), shown.steps, strict=True)
+                        if step.status == "in_progress"
+                    ),
+                    None,
+                )
+        self.s = RequestView(self.source, request, revision, live=live, stage_key=key)
+        self.shown_stage = key if self.s.stage is not None else None
+        if self.shown_stage is None:
+            self.stage_key = None
+
+    @staticmethod
+    def _plans(request: Request):
+        return [plan for plan in request.plans() if request.ended is None or plan.at <= request.ended]
+
+    def tree_rows(self) -> tuple[list[TreeRow], int]:
+        rows = []
+        key = self.s.request.key if isinstance(self.s, RequestView) else self.request_id
+        latest = self.source.history.current if self.source.history is not None else None
+        session_live = self.source.info.alive and self.source.status in _model.ACTIVE_STATUSES
+        for request in self.requests():
+            plans = self._plans(request)
+            revision = (
+                self.s.plan
+                if isinstance(self.s, RequestView) and request.key == key
+                else (plans[-1] if plans else None)
+            )
+            opened = request.key in self.expanded
+            live = session_live and latest is not None and latest.key == request.key and request.ended is None
+            steps = list(zip(step_keys(revision), revision.steps, strict=True)) if revision is not None else []
+            # A historical revision may contain an old in-progress status of the live request.
+            live_plan = live and opened and (request.key != key or self.revision_key is None)
+            active_steps = {step_key for step_key, step in steps if live_plan and step.status == "in_progress"}
+            start = request.started.astimezone()
+            rows.append(
+                TreeRow(
+                    request.key,
+                    request.title or tr("history.untitled"),
+                    status=request.outcome,
+                    expanded=opened if steps else None,
+                    active=live and not active_steps,
+                    when=start,
+                )
+            )
+            if opened:
+                early = early_completions(revision) if revision is not None else set()
+                rows.extend(
+                    TreeRow(
+                        request.key,
+                        step.step,
+                        step=step_key,
+                        active=step_key in active_steps,
+                        status="out_of_order" if step_key in early else step.status,
+                    )
+                    for step_key, step in steps
+                )
+        if self.source.subagents and self.source.info.alive:
+            rows.append(TreeRow(ALL_AGENTS, tr("history.all_agents")))
+        selected = next(
+            (i for i, row in enumerate(rows) if row.request == key and row.step == self.shown_stage),
+            0,
+        )
+        return rows, selected
+
+    def move_tree(self, key: str) -> bool:
+        rows, index = self.tree_rows()
+        if not rows:
+            return False
+        row = rows[index]
+        movement = {"up": -1, "down": 1, "home": -len(rows), "end": len(rows), "pgup": -8, "pgdn": 8}
+        target = row
+        if key in movement:
+            target = rows[min(max(0, index + movement[key]), len(rows) - 1)]
+        elif key == "left":
+            if row.step is not None:
+                target = next(item for item in rows if item.request == row.request and item.step is None)
+            else:
+                self.expanded.discard(row.request)
+        elif key == "right":
+            if row.expanded is False:
+                self.expanded.add(row.request)
+            elif row.expanded and index + 1 < len(rows):
+                target = rows[index + 1]
+        else:
+            return False
+        active = self.s.request.key if isinstance(self.s, RequestView) else self.request_id
+        if active != target.request:
+            self.revision_key = None
+        self.request_id, self.stage_key = target.request, target.step
+        self.plan_sel, self.scroll = None, 0
+        self.prepare()
+        return True
+
+    def move_revision(self, direction: int) -> None:
+        if not isinstance(self.s, RequestView):
+            return
+        plans = self._plans(self.s.request)
+        options = [plan.key for plan in plans] + [None]
+        index = options.index(self.revision_key) if self.revision_key in options else len(options) - 1
+        key = options[min(max(0, index + direction), len(options) - 1)]
+        if key != self.revision_key:
+            self.request_id = self.s.request.key  # background updates must not move this view
+            self.stage_key = self.shown_stage
+            self.revision_key, self.plan_sel, self.scroll = key, None, 0
+            self.prepare()
+
+    def request_header(self, width: int, max_lines: int | None = None) -> tuple[Text, int]:
+        s = self.s
+        stamp = (s.request.started if s.live else s.at).astimezone().strftime("%d.%m %H:%M")
+        status = tr("history.current") if s.live else tr("history.snapshot")
+        plans = self._plans(s.request)
+        revision = next((i for i, p in enumerate(plans, 1) if p.key == self.revision_key), None)
+        state = tr("history.revision", n=revision, total=len(plans)) if revision else status
+        if s.request.outcome in (FAILED, STALE) and not revision and s.stage is None:
+            state = join(state, tr(f"status.{s.request.outcome}"))
+        if not s.plan_steps:
+            state = join(state, tr(s.plan_missing))
+        name = s.stage.step.step if s.stage is not None else s.request.title or tr("history.untitled")
+        context = Text(join(state, stamp), style=C.dim, no_wrap=True, overflow="ellipsis")
+        lines = wrapped_title(name, width)
+        if max_lines is not None and len(lines) > max_lines:
+            lines = (*lines[: max_lines - 1], join(lines[max_lines - 1], "…", sep=""))
+        title = Text("\n" + "\n".join(lines), style=bold(C.text), no_wrap=True, overflow="ellipsis")
+        return Text.assemble(context, title, no_wrap=True, overflow="ellipsis"), len(lines) + 1
+
+    def stage_header(self) -> Text:
+        stage = self.s.stage
+        summary = tr(stage.state)
+        if self.s.plan is not None and self.shown_stage in early_completions(self.s.plan):
+            summary = join(tr("history.done_out_of_order"), summary)
+        if len(stage.windows) == 1:
+            start, end = stage.windows[0]
+            summary = join(summary, f"{start.astimezone():%H:%M:%S}–{end.astimezone():%H:%M:%S}")
+        elif stage.windows:
+            summary = join(summary, tr("history.stage_intervals", n=len(stage.windows)))
+        return Text(summary, style=C.dim, no_wrap=True, overflow="ellipsis")
 
     @property
     def line_scroll(self) -> bool:
@@ -777,7 +1021,8 @@ class SessionPainter:
         if running := s.running_bg_tasks():
             head.append((tr("footer.bg"), status_count(RUNNING, len(running)), C.cyan))
         ctx = (tr("footer.ctx"), fmt_k(s.main.context_tokens), C.text)
-        last = [(tr("footer.last_action"), ago(s.main.idle(now())), C.text)] if s.main.last_ts else []
+        at = s.at if isinstance(s, RequestView) else now()
+        last = [(tr("footer.last_action"), ago(s.main.idle(at)), C.text)] if s.main.last_ts else []
         return status_line([*head, ctx, *last], [*head, ctx], head)
 
     def header(self, at: datetime) -> RenderableType:
@@ -808,23 +1053,24 @@ class SessionPainter:
         s = self.s
         out: list[Section] = []
         steps = getattr(s, "plan_steps", ())
-        if not steps and s.session_id.startswith("codex:"):
+        if not steps and (isinstance(s, RequestView) or s.session_id.startswith("codex:")):
             out.append(
                 Section(
                     Text(
                         tr(
                             "session.plan_unreadable"
                             if getattr(s, "plan_read_error", False)
-                            else "session.plan_missing"
+                            else getattr(s, "plan_missing", "session.plan_missing")
                         ),
                         style=C.dim,
                     )
                 )
             )
-            if self.plan_open:
+            if self.plan_open and not isinstance(s, RequestView):
                 out.append(Section(Text(tr("session.plan_help"), overflow="fold")))
-        for start in range(0, len(steps), 5):
-            out.append(Section(session_plan_panel(s, start)))
+        if self.plan_open or not self.has_history:
+            for start in range(0, len(steps), 5):
+                out.append(Section(session_plan_panel(s, start)))
         if self.plan_open:
             return out, 0
         tasks = s.recent_bg_tasks(at)
@@ -863,23 +1109,46 @@ class SessionPainter:
         if self.plan_open:
             return KeyBar([("↑↓ PgUp PgDn", tr("key.scroll"), 1), ("p", tr("key.back"), 0), ("q", tr("key.quit"), 0)])
         bar = keybar("session", multi, False, self.view, self.plan_sel is not None)
-        if getattr(self.s, "plan_steps", ()) or self.s.session_id.startswith("codex:"):
+        bar.items.insert(0, ("h", tr("history.requests"), 1))
+        if self.has_history:
+            bar.items.insert(1, ("↑↓", tr("history.tree_keys"), 1))
+            bar.items.insert(2, ("←→", tr("history.branches"), 2))
+            if self.request_id is None:
+                bar.items.insert(3, ("f", tr("history.current"), 2))
+        if isinstance(self.s, RequestView):
+            if self.s.request.revisions:
+                bar.items.insert(1, ("[ ]", tr("history.revisions"), 2))
+            if self.request_id:
+                bar.items = [item for item in bar.items if item[0] != "f"]
+                bar.items.insert(0, ("f", tr("history.current"), 1))
+        has_plan = getattr(self.s, "plan_steps", ())
+        if has_plan or isinstance(self.s, RequestView) or self.s.session_id.startswith("codex:"):
             bar.items.insert(0, ("p", tr("key.plan"), 1))
-        if getattr(self.s, "plan_steps", ()):
+        if has_plan and not self.has_history:
             bar.items.insert(1, ("↑↓", tr("key.phase" if self.view == "graph" else "key.scroll"), 2))
         return bar
 
     def _parts(self, w: int, h: int, tabs, keys, animate: bool) -> list[tuple[RenderableType, int | None]]:
         at, t = now(), time.monotonic()
+        heading = []
+        if isinstance(self.s, RequestView):
+            at, animate = self.s.at, animate and self.s.live
+            heading.append(self.request_header(w, max(1, h - 8)))
+            if self.s.stage is not None:
+                heading.append((self.stage_header(), 1))
         if self.plan_open:
-            return [(self.header(at), 2), (CardsView(self, at, t, animate), None), (keys, 1)]
-        fixed = 2 + (1 if tabs is not None else 0)
+            return [*heading, (self.header(at), 2), (CardsView(self, at, t, animate), None), (keys, 1)]
+        if isinstance(self.s, RequestView) and self.s.stage_waiting:
+            return [*heading, (Blank(), None), (keys, 1)]
+        heading_rows = sum(size for _, size in heading)
+        fixed = 2 + (1 if tabs is not None else 0) + heading_rows
         if self.view == "graph" and w >= MIN_W:
-            sg = SessionGraph(self, at, t, animate=animate)
+            sg = SessionGraph(self, at, t, animate=animate, sidebar=not self.has_history)
             plan = sg.plan(w, h - fixed - LOG_MIN - 2)
             if plan is not None:
                 log_rows = log_size(h - fixed - plan[3] - 2, len(self.s.events))
                 return [
+                    *heading,
                     *([(tabs, 1)] if tabs is not None else []),
                     (sg, None),
                     (log_panel(self.log_items(log_rows), log_rows), log_rows + 2),
@@ -887,9 +1156,10 @@ class SessionPainter:
                     (keys, 1),
                 ]
         log_rows = max(LOG_MIN, min(8, h // 6))
-        if h - 6 - (log_rows + 2) < 6:
+        if h - 6 - heading_rows - (log_rows + 2) < 6:
             log_rows = 0
         parts: list[tuple[RenderableType, int | None]] = [
+            *heading,
             (self.header(at), 2),
             (tabs if tabs is not None else Blank(), 1),
             (CardsView(self, at, t, animate), None),
@@ -897,6 +1167,19 @@ class SessionPainter:
         if log_rows:
             parts.append((log_panel(self.log_items(log_rows), log_rows), log_rows + 2))
         return [*parts, (self.footer(), 1), (keys, 1)]
+
+    @staticmethod
+    def _step_link(height: int, start: int, target: int, into_graph: bool) -> Text:
+        line = Canvas(3, height)
+        if start == target:
+            line.put(0, target, "┄┄", C.orange)
+        else:
+            down = start < target
+            line.put(0, start, "┄┐" if down else "┄┘", C.orange)
+            line.vline(1, min(start, target) + 1, max(start, target) - 1, C.orange, "┆")
+            line.put(1, target, "└" if down else "┌", C.orange)
+        line.put(2, target, "┄" if into_graph else "►", C.orange)
+        return line.to_text()
 
     def screen(
         self,
@@ -907,19 +1190,57 @@ class SessionPainter:
     ) -> RenderableType:
         """The full-screen frame; ``animate`` False – a still one (no spinners, no flowing dots)."""
         keys = keys if keys is not None else self.keys()
-        return Sized(lambda w, h: layout(self._parts(w, h, tabs, keys, animate)), height)
+
+        def build(w: int, h: int):
+            self.tree_inline = self.has_history and w >= SIDEBAR_MIN_W and h >= 10 and not self.plan_open
+            if not self.tree_inline:
+                return layout(self._parts(w, h, tabs, keys, animate))
+            rows, index = self.tree_rows()
+            linked = self.view == "graph" and isinstance(self.s, RequestView) and self.s.stage is not None
+            gutter_width = 3 if linked else 0
+            sidebar = min(42, max(30, w // 3), w - MIN_W - gutter_width)
+            parts = self._parts(w - sidebar - gutter_width, h, tabs, keys, animate)[:-1]
+            tree, selected_line = HistoryTree(rows, index).view(sidebar - 4, h - 3)
+            columns = [Layout(Panel(tree, box=box.ROUNDED, border_style=C.dim), size=sidebar)]
+            if linked and selected_line is not None:
+                target = parts[0][1] or 0  # stage heading when there is no diagram
+                offset = 0
+                into_graph = False
+                for part, size in parts:
+                    if isinstance(part, SessionGraph):
+                        part.linked_step = into_graph = True
+                        target = offset + part.ANCHOR_ROW
+                        break
+                    offset += size or 0
+                gutter = self._step_link(h - 1, selected_line + 1, target, into_graph)
+                columns.append(Layout(gutter, size=gutter_width))
+            right = layout(parts)
+            body = Layout()
+            body.split_row(*columns, Layout(right))
+            return layout([(body, None), (keys, 1)])
+
+        return Sized(build, height)
 
     def snapshot(self, log_rows: int = 12, tabs: RenderableType | None = None, height: int = 30) -> RenderableType:
         def build(w: int, _h) -> RenderableType:
             at, t = now(), 0.0
+            heading = []
+            if isinstance(self.s, RequestView):
+                at = self.s.at
+                heading.append(self.request_header(w)[0])
+                if self.s.stage is not None:
+                    heading.append(self.stage_header())
             if self.plan_open:
-                return Group(self.header(at), CardsView(self, at, t, False))
+                return Group(*heading, self.header(at), CardsView(self, at, t, False))
+            if isinstance(self.s, RequestView) and self.s.stage_waiting:
+                return Group(*heading)
             log = log_panel(self.log_items(log_rows), log_rows)
             if self.view == "graph" and w >= MIN_W:
-                sg = SessionGraph(self, at, t, height, animate=False)
+                sg = SessionGraph(self, at, t, height, animate=False, sidebar=not self.has_history)
                 if sg.plan(w, height) is not None:
-                    return Group(*([tabs] if tabs is not None else []), sg, log, self.footer())
+                    return Group(*heading, *([tabs] if tabs is not None else []), sg, log, self.footer())
             return Group(
+                *heading,
                 self.header(at),
                 tabs if tabs is not None else Text(""),
                 CardsView(self, at, t, False),

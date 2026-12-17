@@ -174,15 +174,43 @@ scrollable sections so long plans remain accessible.
 | `o`, `0`, Esc | Return to overview |
 | Tab / Shift+Tab, → / ← | Next / previous item |
 | Enter | Open the first item from overview |
-| ↑ / ↓ | Select a workflow/session plan stage; scroll cards or the full plan |
-| `f` | Follow the current Claude workflow phase; reset session scroll |
+| ↑ / ↓ | Select a request or step in the session tree, select a workflow phase, or scroll the full plan |
+| ← / → in the tree | Collapse or expand a request, or return to its row from a step |
+| `f` | Return to the current request from history; follow the current Claude workflow phase |
 | PgUp / PgDn, Home / End | Navigate plan stages, cards or the full plan |
 | p / Esc | Open the full session plan or setup help / return |
+| `h`, ↑ / ↓, Enter | Open history, select and open a request |
+| `[` / `]` | Previous / next plan revision in a snapshot |
 | `v` | Switch diagram/cards |
 | `a` | Expand all Claude workflow phases in cards |
 | `q`, Ctrl+C | Quit |
 
 The footer lists the available controls. Letter keys also work in the Russian keyboard layout.
+
+### Request history
+
+The session detail has a tree of requests and plan steps on the left. Selecting a row immediately
+updates the graph on the right. A request row shows its full graph. A step row shows the work
+observed during the step or the agents directly assigned to a Claude workflow phase. The graph
+indicates when step boundaries are missing. Use `[` and `]` to switch revisions and `f` to return
+to the current step.
+An active step has a green background and a left accent. The `›` marker shows the selected
+row. A collapsed active request shows the background on its own row.
+In a wide terminal, an orange line links the selected step to the graph. A pending step
+shows its state; use plan revisions to review any earlier work on it. In an explicit plan,
+an amber check means a step was marked complete before preceding steps.
+
+In a narrow terminal, `h` opens the full-width tree, Enter opens the graph, and Esc returns
+to the tree. From the overview, `h` lists sessions with recorded history. This works for Codex,
+Claude Code and OpenCode, including after a restart. If an agent finishes after the snapshot,
+its card shows the later outcome.
+
+Snapshots are stored locally in `~/.local/share/wfwatch/history.sqlite3`. Set `WFWATCH_HISTORY_DB`
+to use another path. Reconstructing earlier requests depends on the events available from the
+client. For Codex, wfwatch can also reconstruct revisions from recorded successful
+`wfwatch plan set` and `wfwatch plan step` results. Claude Code can show phases from a linked
+workflow or a recorded `TodoWrite`. Requests
+without a checklist still have an agent graph.
 
 ### Status and retention
 

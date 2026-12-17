@@ -285,6 +285,17 @@ class Store:
                 found.update((row[0], self._message(row)) for row in rows)
         return sorted(found.values(), key=lambda r: (r.created or datetime.min.replace(tzinfo=timezone.utc), r.seq))
 
+    def history_messages(self, session_id: str):
+        cursor = self.db.execute(
+            f"select {_MESSAGE_COLUMNS} from session_message m where m.session_id=? order by m.seq, m.id",
+            (session_id,),
+        )
+        try:
+            for row in cursor:
+                yield self._message(row)
+        finally:
+            cursor.close()
+
     def jobs(self, session_ids: Iterable[str]) -> list[JobRow]:
         """Background jobs of these sessions and the ones whose child session is one of them."""
         out = []

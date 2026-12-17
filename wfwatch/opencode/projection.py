@@ -99,7 +99,7 @@ def _todo_steps(value: object) -> list[m.PlanStep] | None:
         step = m.first_line(todo["content"], 500)
         if not step:
             return None
-        steps.append(m.PlanStep(step, status))
+        steps.append(m.PlanStep(step, status, m._s(todo.get("id"))))
     return steps
 
 
@@ -320,11 +320,11 @@ class Projection:
                 task.output_path = str(path)
 
 
-def _part_time(part: dict) -> datetime | None:
+def _part_time(part: dict, field: str = "created") -> datetime | None:
     time = part.get("time")
     if not isinstance(time, dict):
         return None
-    value = time.get("created")
+    value = time.get(field)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
         return None
     try:

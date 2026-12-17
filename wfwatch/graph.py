@@ -966,15 +966,27 @@ class SessionGraph(Diagram):
     MORE_HINT = "fan.session_more"
     ACTIONS_W = 40
     BG_MAX = 4  # lines of background commands at most
+    ANCHOR_ROW = TOP + 1
 
-    def __init__(self, painter, at: datetime, t: float, height: int | None = None, animate: bool = True):
+    def __init__(
+        self,
+        painter,
+        at: datetime,
+        t: float,
+        height: int | None = None,
+        animate: bool = True,
+        *,
+        sidebar: bool = True,
+    ):
         super().__init__(painter.colors, at, t, height, animate)
         self.p = painter
         self.s: SessionWatch = painter.s
         self.live = self.s.status == BUSY
+        self.sidebar = sidebar
+        self.linked_step = False
         self.checklist = (
             SessionPlanSidebar(self.s, at, t, animate, painter.selected_plan())
-            if getattr(self.s, "plan_steps", ())
+            if sidebar and getattr(self.s, "plan_steps", ())
             else None
         )
 
@@ -1001,7 +1013,7 @@ class SessionGraph(Diagram):
         """How to draw on w×h, or None if the diagram does not fit."""
         if w < MIN_W:
             return None
-        side = w >= SIDEBAR_MIN_W
+        side = self.sidebar and w >= SIDEBAR_MIN_W
         sw = SIDE_W if self.checklist else self.ACTIONS_W
         cw = w - (sw + 4 if side else 0)
         st = session_state_text(self.s, self.at, self.t, self.animate)
@@ -1052,7 +1064,7 @@ class SessionGraph(Diagram):
         c.parts(0, 1, legend, w, "center")
         c.put(0, 2, "─" * w, C.dim)
 
-        side = w >= SIDEBAR_MIN_W
+        side = self.sidebar and w >= SIDEBAR_MIN_W
         sw = SIDE_W if self.checklist else self.ACTIONS_W
         x0 = sw + 4 if side else 0
         cw = w - x0
@@ -1116,6 +1128,13 @@ class SessionGraph(Diagram):
                 self.checklist.sidebar(c, self.checklist.items(), ci, {ci: anchor}, h, nx, flows)
             else:
                 self.actions(c, h, nx, anchor, flows)
+        if self.linked_step:
+            path = hpath(0, nx - 2, anchor)
+            for x, yy in path:
+                c.put(x, yy, "┄", C.orange)
+            c.put(nx - 1, anchor, "►", C.orange)
+            if self.live and self.animate:
+                flows.append((path, C.orange, 0))
         for path, col, off in flows:
             c.flow(path, self.t, col, off)
         return c
@@ -1147,8 +1166,9 @@ class SessionGraph(Diagram):
         c.box(0, 3, sw, h - 3, C.dim, title=tr("session.actions"))
         mine = [e for e in self.s.events if e.who == self.s.main.label][::-1]
         hint = (
-            "session.plan_missing"
-            if (self.s.session_id.startswith("codex:") and not self.s.plan_steps)
+            getattr(self.s, "plan_missing", "session.plan_missing")
+            if not getattr(self.s, "plan_steps", ())
+            and (hasattr(self.s, "plan_missing") or self.s.session_id.startswith("codex:"))
             else "session.newest"
         )
         c.text(2, anchor - 1, tr(hint), sw - 4, C.dim)

@@ -257,7 +257,7 @@ def test_keybar_shows_only_keys_of_current_screen():
     def bar(*a, **kw):
         return " ".join(keybar(*a, **kw).plain.split())
 
-    assert bar("overview", True, False) == "1–9 open Tab next q quit"
+    assert bar("overview", True, False) == "h Session history 1–9 open Tab next q quit"
     assert bar("detail", True, False) == "1–9 go to Tab next o overview ↑↓ phase v cards q quit"
     assert bar("detail", False, False, manual=True) == "o overview ↑↓ phase f follow v cards q quit"
     assert bar("detail", False, False, view="cards") == "o overview ↑↓ phase PgUp PgDn scroll v diagram a expand q quit"

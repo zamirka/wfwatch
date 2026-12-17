@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-17
+
+### Added
+
+- Browse recorded requests for Codex, Claude Code and OpenCode in the session tree or from the
+  overview. The local archive keeps plan revisions and agent graphs available after a restart.
+- Select a request, plan revision or individual step to see the matching agent graph. Claude
+  workflow phases also use recorded agent assignments.
+- Highlight active work independently of keyboard selection. The orange connector points from
+  the selected step to its graph in a wide terminal; `h` opens the tree in a narrow terminal.
+
+### Fixed
+
+- Recover explicit Codex plan revisions from successful recorded `wfwatch plan set` and
+  `wfwatch plan step` commands, including runs made with a CLI that stored only the latest plan.
+- Keep pending steps clear of work from earlier attempts and show newly observed activity on
+  the active step. Mark explicit steps completed ahead of preceding steps with an amber check.
+
 ## [0.6.1] - 2026-11-21
 
 ### Fixed
@@ -252,7 +270,8 @@ Claude Code 2.1.311.
   is restored after `q`, Ctrl+C, SIGTERM and SIGHUP.
 - `--version` and `python -m wfwatch`.
 
-[Unreleased]: https://github.com/zamirka/wfwatch/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/zamirka/wfwatch/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/zamirka/wfwatch/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/zamirka/wfwatch/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/zamirka/wfwatch/compare/v0.5.1...v0.6.0
 [0.4.1]: https://github.com/zamirka/wfwatch/compare/v0.4.0...v0.4.1

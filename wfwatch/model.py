@@ -377,6 +377,8 @@ class Agent:
     journal_status: str = RUNNING  # what the journal says: RUNNING (no result yet), DONE or FAILED
     superseded: bool = False  # replaced by a later attempt (resume, retry): not counted anywhere
     seq: int = 0  # order of the "started" record in the journal
+    history_note: str = ""
+    history_cutoff: datetime | None = None
 
     @property
     def output_tokens(self) -> int:
@@ -385,7 +387,8 @@ class Agent:
     def elapsed(self, at: datetime) -> float:
         if not self.started:
             return 0.0
-        end = at if self.status == RUNNING else (self.last_ts or at)
+        end = min(at, self.history_cutoff) if self.history_cutoff is not None else at
+        end = end if self.status == RUNNING else (self.last_ts or end)
         return max(0.0, (end - self.started).total_seconds())
 
     def idle(self, at: datetime) -> float:
@@ -1143,6 +1146,7 @@ class PlanStep:
 
     step: str
     status: str  # pending | in_progress | completed
+    key: str = ""
 
 
 @dataclass
@@ -1707,6 +1711,7 @@ class SessionWatch:
         self.redirects: dict[str, str] = {}
         self.cwd = ""
         self.error = ""
+        self.history = None
 
     @property
     def name(self) -> str:
@@ -1753,6 +1758,9 @@ class SessionWatch:
     def running_bg_tasks(self) -> list[BgTask]:
         return [t for t in self.bg_map().values() if t.status == RUNNING]
 
+    def own_events(self) -> list[Event]:
+        return [event for event in self.events if event.who == self.main.label]
+
     def in_background(self) -> bool:
         """A background command or agent runs. The registry also knows of commands that the transcript
         does not tell of as background ones (a Monitor)."""
@@ -1780,6 +1788,11 @@ class SessionWatch:
         self.log.poll()
         self._poll_subagents()
         self.poll_bg()
+        if self.history is None:
+            from .history_sources import ClaudeHistory
+
+            self.history = ClaudeHistory(self.transcript)
+        self.history.poll()
 
     def _see_cwd(self, cwd: str) -> None:
         self.cwd = self.cwd or cwd
@@ -1945,6 +1958,8 @@ class Tracker:
     MISSING_SCANS = 2  # a session is gone when it is missing from the registry this many scans in a row
 
     def __init__(self, extra: Path | None = None):
+        from .history import Archive
+
         self.extra = extra  # an explicitly chosen run is always shown
         self.runs: dict[Path, Run] = {}
         self.sessions: dict[str, SessionInfo] = {}
@@ -1958,6 +1973,8 @@ class Tracker:
         self._opencode: dict = {}
         self._cli_grouped: dict[str, dict[Path, Agent]] = {}
         self._cli_hidden: set[str] = set()
+        self._cli_resolved: dict[str, str] = {}
+        self.archive = Archive()
 
     def log(self, transcript: Path) -> SessionLog:
         if transcript not in self.logs:
@@ -2006,6 +2023,7 @@ class Tracker:
             self._missing.pop(sid, None)
         self._scan_sessions()
         self._group_cli_children()
+        self._save_history()
         used = {r.log.path for r in self.runs.values()} | {w.log.path for w in self.watches.values()}
         for p in set(self.logs) - used:
             del self.logs[p]
@@ -2092,6 +2110,7 @@ class Tracker:
         for sid, w in self.watches.items():
             self.guard(w, lambda w=w, sid=sid: w.poll(self.sessions.get(sid)))
         self._group_cli_children()
+        self._save_history()
 
     def _group_cli_children(self) -> None:
         # Remove only our previous overlay; provider adapters own native ancestry.
@@ -2112,6 +2131,7 @@ class Tracker:
             for child in getattr(source, "cli_child_ids", ())
         }
         resolved = resolve_orca_children(launch_ids)
+        self._cli_resolved = resolved
         owners: dict[str, set[str]] = {}
         for sid, watch in self.watches.items():
             for source in (watch, *getattr(watch, "children", [])):
@@ -2135,6 +2155,38 @@ class Tracker:
             watch = self.watches[sid]
             watch.subagents.update(agents)
             watch.bg_agents.extend(a for a in agents.values() if a.status == RUNNING)
+
+    def _save_history(self) -> None:
+        from .history_sources import ClaudeHistory
+
+        children = dict(self.watches)
+        for watch in self.watches.values():
+            children.update((child.session_id, child) for child in getattr(watch, "children", ()))
+        for sid, watch in self.watches.items():
+            timeline = watch.history
+            if timeline is None or sid in self._cli_hidden:
+                continue
+            timeline.running.clear()
+            if isinstance(timeline, ClaudeHistory):
+                timeline.archived_workflows(
+                    {run.run_id: run for run in self.runs.values() if run.session_id == sid},
+                    watch.log,
+                )
+                timeline.archived_agents(
+                    {path.stem.removeprefix("agent-"): a for path, a in watch.subagents.items()},
+                )
+            else:
+                pending = list(timeline.by_child)
+                seen = {sid}
+                while pending:
+                    key = pending.pop()
+                    child = children.get(self._cli_resolved.get(key, key))
+                    if child is None or child.history is None or child.session_id in seen:
+                        continue
+                    seen.add(child.session_id)
+                    timeline.observe_agent(key, child.main, child.history.agent_ends)
+                    pending.extend(sorted(timeline.include_children(key, child.history) - seen))
+            self.archive.save(sid, watch.name, watch.project, timeline)
 
     def errors(self) -> list[str]:
         """Items whose last update failed: 'what: error'."""

@@ -118,6 +118,8 @@ def action_text(a: Action | None) -> str:
 
 def last_action(a: Agent) -> str:
     """What a card shows: the first line of the result of a finished agent, else its last action."""
+    if a.history_note:
+        return a.history_note
     if a.status == DONE and a.result:
         return first_line(a.result)
     return action_text(a.last_action)
@@ -228,6 +230,8 @@ def agent_look(a: Agent) -> str:
 def agent_status(a: Agent, at: datetime, t: float, compact: bool = False, animate: bool = True) -> Text:
     """Status and time of an agent; ``compact`` drops the word of a silent agent (narrow cards);
     ``animate`` False – a still frame: the running dot instead of a spinner."""
+    if a.status == "unknown":
+        return Text("?", style=C.dim)
     if a.superseded:
         return Text(f"{status_icon(SUPERSEDED)} {fmt_dur(a.elapsed(at))}", style=C.dim)
     if a.status == RUNNING and a.idle(at) > IDLE_WARN:
@@ -243,6 +247,8 @@ def sparkline(a: Agent, at: datetime, width: int) -> Text:
     width = max(0, width)
     if not a.started or not a.tool_ts or not width:
         return Text("▁" * width, style=C.dim)
+    if a.history_cutoff is not None:
+        at = min(at, a.history_cutoff)
     end = at if a.status == RUNNING else (a.last_ts or at)
     span = max(1.0, (end - a.started).total_seconds())
     buckets = [0] * width

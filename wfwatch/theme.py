@@ -36,6 +36,10 @@ class Palette:
     dim: str = "dim"  # muted text, borders of inactive things
     key: str = "bold #ffffff on #1f2430"  # key bar: the key
     label: str = "#000000 on #56b6c2"  # key bar: what it does
+    tree_active_background: str = "#173c36"
+    tree_active_text: str = "#f0fff8"
+    tree_active_edge: str = "#72d9ac"
+    tree_cursor: str = "#b6d2fb"
 
     @property
     def agents(self) -> tuple[str, ...]:
@@ -66,6 +70,10 @@ LIGHT = Palette(
     lime="#517836",
     key="bold #ffffff on #3b4252",
     label="#ffffff on #2e767f",
+    tree_active_background="#dfefe7",
+    tree_active_text="#154234",
+    tree_active_edge="#23704f",
+    tree_cursor="#214ca0",
 )
 
 C = Palette(**{f.name: getattr(DARK, f.name) for f in fields(Palette)})  # the palette in use

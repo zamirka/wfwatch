@@ -49,14 +49,35 @@ def validate(data: object, session: str) -> dict:
 
 
 def read(session: str) -> dict | None:
+    return _read_at(plan_path(session), session)
+
+
+def _read_at(path: Path, session: str) -> dict | None:
     try:
-        with plan_path(session).open("rb") as stream:
+        with path.open("rb") as stream:
             raw = stream.read(MAX_BYTES + 1)
     except FileNotFoundError:
         return None
     if len(raw) > MAX_BYTES:
         raise ValueError("Plan file is too large")
     return validate(json.loads(raw), session)
+
+
+def revisions(session: str, latest: dict, after: int = 0):
+    """Only records committed by the compatible current-plan file are visible."""
+    directory = plan_path(session).with_suffix(".revisions")
+    for path in sorted(directory.glob("*.json")):
+        if not path.stem.isascii() or not path.stem.isdecimal():
+            continue
+        if after < int(path.stem) < latest["revision"]:
+            try:
+                data = _read_at(path, session)
+            except (OSError, ValueError, TypeError, RecursionError):
+                continue
+            if data and data["revision"] == int(path.stem):
+                yield data
+    if latest["revision"] > after:
+        yield latest
 
 
 @contextmanager
@@ -88,6 +109,18 @@ def write(path: Path, data: dict) -> None:
     finally:
         if name and os.path.exists(name):
             os.unlink(name)
+
+
+def _commit(path: Path, data: dict, previous: dict | None) -> None:
+    archive = path.with_suffix(".revisions")
+    archive.mkdir(exist_ok=True, mode=0o700)
+    if previous:
+        # Also import the latest legacy revision before replacing it.
+        old = archive / f"{previous['revision']:020}.json"
+        if not old.exists():
+            write(old, previous)
+    write(archive / f"{data['revision']:020}.json", data)
+    write(path, data)  # Atomic commit marker and backward-compatible reader.
 
 
 def main(argv: list[str]) -> int:
@@ -130,7 +163,7 @@ def main(argv: list[str]) -> int:
                         raise ValueError("No approved plan exists")
                     if previous["revision"] != args.revision:
                         raise ValueError("Plan changed; read it again before updating")
-                    data = previous
+                    data = {**previous, "plan": [dict(step) for step in previous["plan"]]}
                     if not 1 <= args.number <= len(data["plan"]):
                         raise ValueError("Step number is out of range")
                     step = data["plan"][args.number - 1]
@@ -144,7 +177,7 @@ def main(argv: list[str]) -> int:
                     data["revision"] += 1
                 data["updated_at"] = datetime.now(timezone.utc).isoformat()
                 validate(data, sid)
-                write(path, data)
+                _commit(path, data, previous)
         print(json.dumps(data, ensure_ascii=False))
         return 0
     except (OSError, ValueError, TypeError) as exc:
